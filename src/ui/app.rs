@@ -159,6 +159,9 @@ pub struct WinampApp {
     pub pending_load: Option<PendingLoad>,
     /// Monotonic counter; bumping it invalidates any load kicked before.
     pub load_generation: u64,
+    /// Repaint handle for worker threads: an idle UI is not drawing frames, so
+    /// a result arriving on a channel must wake it or it is never polled.
+    ctx: egui::Context,
 }
 
 impl Drop for WinampApp {
@@ -270,7 +273,7 @@ fn menu_section(ui: &mut egui::Ui, p: &MenuPalette, title: &str) {
 }
 
 impl WinampApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let _skin = Skin::load_default();
         let mut audio = AudioEngine::new();
         let mut playlist_state = PlaylistWindowState::default();
@@ -402,6 +405,7 @@ impl WinampApp {
             duration_results: None,
             pending_load: None,
             load_generation: 0,
+            ctx: cc.egui_ctx.clone(),
         }
     }
 
@@ -439,6 +443,7 @@ impl WinampApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let (result_tx, result_rx) = std::sync::mpsc::channel::<LoadOutcome>();
         let worker_cancel = cancel.clone();
+        let worker_ctx = self.ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("retroamp-track-load".into())
             .spawn(move || {
@@ -447,6 +452,9 @@ impl WinampApp {
                     Err(error) => LoadOutcome::Failed(error),
                 };
                 let _ = result_tx.send(outcome);
+                // The UI may be idle; without this the outcome sits in the
+                // channel until some unrelated input produces a frame.
+                worker_ctx.request_repaint();
             })
             .is_ok();
         if spawned {
@@ -533,10 +541,21 @@ impl WinampApp {
 
     /// Drain the load outcome, if it has arrived.
     fn poll_pending_load(&mut self) {
-        if let Some(pending) = self.pending_load.as_ref()
-            && let Ok(outcome) = pending.result.try_recv()
+        let outcome = match self.pending_load.as_ref() {
+            Some(pending) => match pending.result.try_recv() {
+                Ok(outcome) => Some(outcome),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                // The worker died before reporting: treat it as a failed load
+                // instead of leaving `pending_load` stuck forever.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(LoadOutcome::Failed("the load worker stopped unexpectedly".into()))
+                }
+            },
+            None => None,
+        };
+        if let Some(outcome) = outcome
+            && let Some(pending) = self.pending_load.take()
         {
-            let pending = self.pending_load.take().expect("just borrowed");
             self.finish_load(pending, outcome);
         }
     }
@@ -550,12 +569,15 @@ impl WinampApp {
         }
         let (jobs, job_receiver) = std::sync::mpsc::channel::<PathBuf>();
         let (results, result_receiver) = std::sync::mpsc::channel::<(PathBuf, u64)>();
+        let worker_ctx = self.ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("retroamp-duration-scan".into())
             .spawn(move || {
                 while let Ok(path) = job_receiver.recv() {
                     if let Some(duration) = crate::audio::probe_duration(&path) {
                         let _ = results.send((path, duration.as_secs()));
+                        // Wake an idle UI so the new duration is painted.
+                        worker_ctx.request_repaint();
                     }
                 }
             })

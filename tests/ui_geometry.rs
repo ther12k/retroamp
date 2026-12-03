@@ -527,6 +527,45 @@ fn run_until<R: Copy>(
 }
 
 #[test]
+fn worker_results_wake_an_idle_ui_instead_of_waiting_for_input() {
+    // The egui backend only runs `update` when something asks for a frame.
+    // Without an explicit repaint request, a load or scan result would sit in
+    // its channel until the user moved the mouse — the stall seen in the
+    // 2026-12-02 comparison, where egui stopped at a broken track.
+    let ctx = Context::default();
+    let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = wakes.clone();
+    ctx.set_request_repaint_callback(move |_| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    let mut app = {
+        let _guard = APP_INIT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        WinampApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()))
+    };
+    // A missing path makes the load fail quickly on the worker thread.
+    app.playlist_state.items = vec![retroamp::ui::playlist_window::PlaylistEntry {
+        title: "Wakeup fixture".into(),
+        path: std::env::temp_dir().join(format!("retroamp-wakeup-{}.wav", std::process::id())),
+        duration_secs: 0,
+    }];
+
+    let before = wakes.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(app.play_track_index(0), "the load must be kicked");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // Deliberately no frames: only the worker's request repaint can advance.
+    while wakes.load(std::sync::atomic::Ordering::SeqCst) == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker never asked for a repaint; an idle UI would never poll it"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn failed_track_attempt_shows_the_title_and_recovery_step() {
     let mut app = OffscreenApp::new(295.0, 362.0);
     app.app.playlist_state.items = vec![retroamp::ui::playlist_window::PlaylistEntry {
