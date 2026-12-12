@@ -758,10 +758,41 @@ struct SymphoniaSource {
     sample_index: usize,
     shared_params: Arc<Mutex<AudioParams>>,
     mono_vis_buffer: Arc<Mutex<Vec<f32>>>,
+    /// Last parameters the audio path successfully polled. The audio path
+    /// never blocks on `shared_params`: a contended poll reuses this cache
+    /// for one packet instead of waiting on the UI thread.
+    cached_params: AudioParams,
     is_finished: Arc<AtomicBool>,
     // 10 Biquad filters per channel (up to 2 channels)
     eq_filters: [[BiquadFilter; 10]; 2],
     last_applied_eq: EqSettings,
+}
+
+/// Poll shared parameters without ever blocking the audio path.
+///
+/// Returns `None` when the UI thread holds the lock; the caller reuses its
+/// cached parameters for this packet. A pending seek is only `take()`n when
+/// the lock is acquired, so contention delays a seek by one packet instead
+/// of dropping it.
+fn poll_shared_params(shared: &Mutex<AudioParams>) -> Option<(Option<Duration>, AudioParams)> {
+    let mut params = shared.try_lock()?;
+    let seek_request = params.seek_request.take();
+    Some((seek_request, params.clone()))
+}
+
+/// Push mono visualizer samples without blocking; drop the chunk when the
+/// UI thread holds the buffer. One dropped visualizer frame is invisible,
+/// a blocked audio callback is an audible glitch.
+fn push_mono_vis(buffer: &Mutex<Vec<f32>>, chunk: &[f32]) -> bool {
+    let Some(mut vbuf) = buffer.try_lock() else {
+        return false;
+    };
+    vbuf.extend_from_slice(chunk);
+    if vbuf.len() > 2048 {
+        let excess = vbuf.len() - 2048;
+        vbuf.drain(0..excess);
+    }
+    true
 }
 
 impl SymphoniaSource {
@@ -802,7 +833,10 @@ impl SymphoniaSource {
         cancellation: &AtomicBool,
         priming_packet_budget: usize,
     ) -> Result<Self, String> {
-        let initial_eq = shared_params.lock().eq;
+        // Construction runs on the background decode thread, not the audio
+        // callback, so one blocking read to seed the cache is fine.
+        let cached_params = shared_params.lock().clone();
+        let initial_eq = cached_params.eq;
         let mut filters = [[BiquadFilter::default(); 10]; 2];
 
         // Initialize biquad filters for each band and channel
@@ -834,6 +868,7 @@ impl SymphoniaSource {
             sample_index: 0,
             shared_params,
             mono_vis_buffer,
+            cached_params,
             is_finished,
             eq_filters: filters,
             last_applied_eq: initial_eq,
@@ -843,10 +878,13 @@ impl SymphoniaSource {
     }
 
     fn check_and_update_dsp(&mut self) -> bool {
-        let (seek_request, eq) = {
-            let mut params = self.shared_params.lock();
-            (params.seek_request.take(), params.eq)
+        let Some((seek_request, params)) = poll_shared_params(&self.shared_params) else {
+            // UI holds the lock: keep cached EQ/balance and leave any seek
+            // request in place for the next packet. Never wait here.
+            return false;
         };
+        self.cached_params = params;
+        let eq = self.cached_params.eq;
         let mut reset_filters = false;
         let mut seek_succeeded = false;
         if let Some(target_pos) = seek_request {
@@ -861,7 +899,9 @@ impl SymphoniaSource {
                     self.sample_index = 0;
                     self.stream_ended = false;
                     self.is_finished.store(false, Ordering::SeqCst);
-                    self.mono_vis_buffer.lock().clear();
+                    if let Some(mut vbuf) = self.mono_vis_buffer.try_lock() {
+                        vbuf.clear();
+                    }
                     self.seek_target_ts = (seeked.actual_ts < seeked.required_ts)
                         .then_some(seeked.required_ts);
                     reset_filters = true;
@@ -1013,7 +1053,7 @@ impl SymphoniaSource {
         }
 
         let channels = self.channels as usize;
-        let params = self.shared_params.lock().clone();
+        let params = self.cached_params.clone();
         let (pan_l, pan_r) = if params.balance < 0.0 {
             (1.0, 1.0 + params.balance)
         } else if params.balance > 0.0 {
@@ -1051,12 +1091,7 @@ impl SymphoniaSource {
         }
 
         if !mono_vis_chunk.is_empty() {
-            let mut vbuf = self.mono_vis_buffer.lock();
-            vbuf.extend_from_slice(&mono_vis_chunk);
-            if vbuf.len() > 2048 {
-                let excess = vbuf.len() - 2048;
-                vbuf.drain(0..excess);
-            }
+            push_mono_vis(&self.mono_vis_buffer, &mono_vis_chunk);
         }
 
         if self.current_frame_samples.is_empty() {
@@ -1083,7 +1118,10 @@ impl Iterator for SymphoniaSource {
     fn next(&mut self) -> Option<Self::Item> {
         let seek_pending = self.sample_index == 0
             && !self.current_frame_samples.is_empty()
-            && self.shared_params.lock().seek_request.is_some();
+            && self
+                .shared_params
+                .try_lock()
+                .is_some_and(|params| params.seek_request.is_some());
         if seek_pending && self.check_and_update_dsp() && !self.load_next_audio_span() {
             return None;
         }
@@ -1427,6 +1465,39 @@ mod framing_tests {
     fn surround_wav_preserves_frame_count() {
         let (channels, samples) = decode_through_source(wav(6, 800), 6);
         assert_eq!((channels, samples), (6, 4800), "5.1 × 800 frames must emit all 6 samples per frame");
+    }
+
+    #[test]
+    fn contended_poll_never_blocks_and_seek_survives() {
+        let shared = Mutex::new(AudioParams {
+            volume: 1.0,
+            balance: 0.25,
+            eq: EqSettings::default(),
+            seek_request: Some(Duration::from_millis(10)),
+        });
+        {
+            let _ui_hold = shared.lock();
+            assert!(poll_shared_params(&shared).is_none());
+        }
+        // The seek was delayed by contention, not dropped.
+        let (seek, params) = poll_shared_params(&shared).expect("uncontended poll succeeds");
+        assert_eq!(seek, Some(Duration::from_millis(10)));
+        assert_eq!(params.balance, 0.25);
+        // And it is consumed exactly once.
+        let (seek, _) = poll_shared_params(&shared).unwrap();
+        assert_eq!(seek, None);
+    }
+
+    #[test]
+    fn contended_visualizer_push_drops_chunk_instead_of_blocking() {
+        let buffer = Mutex::new(vec![0.5]);
+        {
+            let _ui_hold = buffer.lock();
+            assert!(!push_mono_vis(&buffer, &[1.0, 2.0]));
+        }
+        assert_eq!(*buffer.lock(), vec![0.5], "dropped chunk leaves buffer intact");
+        assert!(push_mono_vis(&buffer, &[1.0]));
+        assert_eq!(*buffer.lock(), vec![0.5, 1.0]);
     }
 
     #[test]
