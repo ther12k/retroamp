@@ -14,6 +14,26 @@ use std::time::Duration;
 
 const PEAK_BUCKETS: usize = 1200;
 
+/// What to do on the frame a selection boundary at track EOF is first
+/// observed, given whether the player has already drained.
+#[derive(Debug, PartialEq, Eq)]
+enum EofAction {
+    /// A-B loop, already drained: restart this frame.
+    RestartNow,
+    /// Still draining: hold auto-advance suppression until drained.
+    SuppressWait,
+    /// One-shot, already drained: handled this frame, finish consumed.
+    EndNow,
+}
+
+fn eof_action(ab_loop: bool, drained: bool) -> EofAction {
+    match (ab_loop, drained) {
+        (true, true) => EofAction::RestartNow,
+        (false, true) => EofAction::EndNow,
+        (_, false) => EofAction::SuppressWait,
+    }
+}
+
 pub struct EditWindowState {
     pub show: bool,
     loaded_path: Option<PathBuf>,
@@ -111,12 +131,7 @@ impl EditWindowState {
             if engine.is_drained_finished() {
                 self.eof_suppress = false;
                 if self.ab_loop {
-                    if let (Some((start, _)), Some(path)) =
-                        (self.selection, self.loaded_path.clone())
-                    {
-                        let _ = engine.play_file(&path);
-                        engine.seek(self.frame_to_duration(start));
-                    }
+                    self.restart_loop(engine);
                 }
             }
             return true;
@@ -137,9 +152,14 @@ impl EditWindowState {
         if self.ab_loop {
             if let Some((start, end)) = self.selection {
                 if at_eof_boundary(end) {
-                    // Wait for drain before restarting; suppress advance
-                    // on every frame until then.
-                    self.eof_suppress = true;
+                    // First frame observing EOF may already be drained
+                    // (callback emptied between UI ticks): restart now,
+                    // or update() stops playback this frame and the loop
+                    // never resumes. Only wait while still draining.
+                    match eof_action(true, engine.is_drained_finished()) {
+                        EofAction::RestartNow => self.restart_loop(engine),
+                        _ => self.eof_suppress = true,
+                    }
                     return true;
                 }
                 if engine.position >= self.frame_to_duration(end) {
@@ -152,8 +172,13 @@ impl EditWindowState {
         if let Some(end) = self.play_until {
             if at_eof_boundary(end) {
                 self.play_until = None;
-                self.eof_suppress = true;
-                return true; // suppress auto-advance until drained
+                // Already drained: this frame's handled=true suppresses
+                // auto-advance and update() consumes the finish. Still
+                // draining: hold suppression until drained.
+                if eof_action(false, engine.is_drained_finished()) == EofAction::SuppressWait {
+                    self.eof_suppress = true;
+                }
+                return true;
             }
             if engine.position >= self.frame_to_duration(end) {
                 engine.pause();
@@ -162,6 +187,13 @@ impl EditWindowState {
             }
         }
         false
+    }
+
+    fn restart_loop(&self, engine: &mut AudioEngine) {
+        if let (Some((start, _)), Some(path)) = (self.selection, self.loaded_path.clone()) {
+            let _ = engine.play_file(&path);
+            engine.seek(self.frame_to_duration(start));
+        }
     }
 
     fn poll_loading(&mut self) {
@@ -402,17 +434,26 @@ pub fn render_edit_window(ui: &mut Ui, state: &mut EditWindowState, engine: &mut
                                 20.0 * edit::normalize_gain(slice, -1.0).log10(),
                             ));
                         }
-                        let (_, peak, rms, norm) =
-                            state.stats_cache.unwrap_or(((s, e), 0.0, 0.0, 0.0));
-                        ui.label(format!(
-                            "Selection {} – {} ({:.2}s) · peak {:.1} dB · RMS {:.1} dB · normalize {:+.1} dB",
-                            fmt_time(state.frame_to_duration(s)),
-                            fmt_time(state.frame_to_duration(e)),
-                            (e - s) as f64 / f64::from(a.sample_rate.max(1)),
-                            peak,
-                            rms,
-                            norm,
-                        ));
+                        if state.drag_anchor.is_some() {
+                            ui.label(format!(
+                                "Selection {} – {} ({:.2}s) · stats updating…",
+                                fmt_time(state.frame_to_duration(s)),
+                                fmt_time(state.frame_to_duration(e)),
+                                (e - s) as f64 / f64::from(a.sample_rate.max(1)),
+                            ));
+                        } else {
+                            let (_, peak, rms, norm) =
+                                state.stats_cache.unwrap_or(((s, e), 0.0, 0.0, 0.0));
+                            ui.label(format!(
+                                "Selection {} – {} ({:.2}s) · peak {:.1} dB · RMS {:.1} dB · normalize {:+.1} dB",
+                                fmt_time(state.frame_to_duration(s)),
+                                fmt_time(state.frame_to_duration(e)),
+                                (e - s) as f64 / f64::from(a.sample_rate.max(1)),
+                                peak,
+                                rms,
+                                norm,
+                            ));
+                        }
                     }
                     _ => {
                         ui.label("No selection (export uses the whole track).");
@@ -485,4 +526,28 @@ pub fn render_edit_window(ui: &mut Ui, state: &mut EditWindowState, engine: &mut
             ui.label(&state.status);
         });
     state.show = open;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{eof_action, EofAction};
+
+    #[test]
+    fn eof_first_frame_already_drained_restarts_loop() {
+        // Decoder EOF + player empty on first observing frame: restart
+        // same frame, never wait for a suppression frame that update()
+        // would consume as stop.
+        assert_eq!(eof_action(true, true), EofAction::RestartNow);
+    }
+
+    #[test]
+    fn eof_pending_drain_suppresses_until_drained() {
+        assert_eq!(eof_action(true, false), EofAction::SuppressWait);
+        assert_eq!(eof_action(false, false), EofAction::SuppressWait);
+    }
+
+    #[test]
+    fn eof_one_shot_already_drained_ends_now() {
+        assert_eq!(eof_action(false, true), EofAction::EndNow);
+    }
 }
