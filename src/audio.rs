@@ -539,6 +539,85 @@ pub fn probe_duration(path: &Path) -> Option<Duration> {
     }
 }
 
+/// Whole file decoded to interleaved f32, for the waveform editor.
+/// Playback streams; editing needs random access, so this buffers the
+/// track. Call it off the UI thread. A mid-stream format change stops
+/// the decode (same rule as playback) rather than corrupting the buffer.
+pub struct DecodedAudio {
+    pub samples: Vec<f32>,
+    pub channels: u16,
+    pub sample_rate: u32,
+}
+
+pub fn decode_file_samples(path: &Path) -> Result<DecodedAudio, String> {
+    decode_guarded("Unable to decode the file for editing", || {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(ext);
+        }
+        let probed = symphonia::default::get_probe()
+            .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+            .map_err(|e| format!("Audio format probe error: {e}"))?;
+        let mut format = probed.format;
+        let track = format
+            .tracks()
+            .iter()
+            .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            .ok_or("No audio track found")?;
+        let track_id = track.id;
+        let mut decoder = symphonia::default::get_codecs()
+            .make(&track.codec_params, &DecoderOptions::default())
+            .map_err(|e| format!("Codec initialization error: {e}"))?;
+
+        let mut samples = Vec::new();
+        let mut layout: Option<(usize, u32)> = None;
+        loop {
+            let packet = match format.next_packet() {
+                Ok(packet) => packet,
+                Err(SymphoniaError::IoError(e))
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break
+                }
+                Err(_) => break,
+            };
+            if packet.track_id() != track_id {
+                continue;
+            }
+            let decoded = match decoder.decode(&packet) {
+                Ok(decoded) => decoded,
+                Err(SymphoniaError::DecodeError(_)) => continue,
+                Err(_) => break,
+            };
+            let spec = *decoded.spec();
+            let channels = spec.channels.count();
+            if channels == 0 || spec.rate == 0 {
+                continue;
+            }
+            match layout {
+                None => layout = Some((channels, spec.rate)),
+                Some((c, r)) if c != channels || r != spec.rate => break,
+                _ => {}
+            }
+            let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+            buf.copy_interleaved_ref(decoded);
+            let complete = buf.samples().len() / channels * channels;
+            samples.extend_from_slice(&buf.samples()[..complete]);
+        }
+        let (channels, sample_rate) = layout.ok_or("Audio track contains no decodable samples")?;
+        if samples.is_empty() {
+            return Err("Audio track contains no decodable samples".into());
+        }
+        Ok(DecodedAudio {
+            samples,
+            channels: channels as u16,
+            sample_rate,
+        })
+    })
+}
+
 /// Helper: Extract ID3 and format metadata from audio file
 fn extract_metadata(path: &Path) -> Result<TrackMetadata, String> {
     decode_guarded("Unable to read audio metadata", || read_metadata(path))

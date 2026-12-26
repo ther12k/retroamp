@@ -1,0 +1,325 @@
+//! Waveform editor window: peaks, drag selection, trim-silence,
+//! normalize stats, A-B loop, export selection as WAV.
+//!
+//! Ideas adopted clean-room from ruAudacity's editor workflow; all code
+//! is RetroAmp's own (see docs/EDITOR_PLAN.md). Editing is
+//! non-destructive: the source file is never written.
+
+use crate::audio::{decode_file_samples, AudioEngine, DecodedAudio};
+use crate::edit;
+use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
+
+const PEAK_BUCKETS: usize = 1200;
+
+pub struct EditWindowState {
+    pub show: bool,
+    loaded_path: Option<PathBuf>,
+    audio: Option<DecodedAudio>,
+    peaks: Vec<(f32, f32)>,
+    /// Selection in frames `[start, end)`.
+    selection: Option<(usize, usize)>,
+    drag_anchor: Option<usize>,
+    pub ab_loop: bool,
+    normalize_on_export: bool,
+    fade_on_export: bool,
+    status: String,
+    loading: Option<Receiver<(PathBuf, Result<DecodedAudio, String>)>>,
+}
+
+impl Default for EditWindowState {
+    fn default() -> Self {
+        Self {
+            show: false,
+            loaded_path: None,
+            audio: None,
+            peaks: Vec::new(),
+            selection: None,
+            drag_anchor: None,
+            ab_loop: false,
+            normalize_on_export: true,
+            fade_on_export: true,
+            status: "Load the current track to edit its waveform.".into(),
+            loading: None,
+        }
+    }
+}
+
+impl EditWindowState {
+    fn frames(&self) -> usize {
+        self.audio
+            .as_ref()
+            .map(|a| a.samples.len() / usize::from(a.channels.max(1)))
+            .unwrap_or(0)
+    }
+
+    fn frame_to_duration(&self, frame: usize) -> Duration {
+        match &self.audio {
+            Some(a) if a.sample_rate > 0 => {
+                Duration::from_secs_f64(frame as f64 / f64::from(a.sample_rate))
+            }
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// A-B loop enforcement, called every frame from the app update.
+    pub fn enforce_ab_loop(&self, engine: &mut AudioEngine) {
+        if !self.ab_loop || !engine.is_playing() {
+            return;
+        }
+        if let Some((start, end)) = self.selection {
+            if engine.position >= self.frame_to_duration(end) {
+                engine.seek(self.frame_to_duration(start));
+            }
+        }
+    }
+
+    fn poll_loading(&mut self) {
+        let Some(rx) = &self.loading else { return };
+        match rx.try_recv() {
+            Ok((path, Ok(decoded))) => {
+                self.peaks = edit::compute_peaks(
+                    &decoded.samples,
+                    usize::from(decoded.channels),
+                    PEAK_BUCKETS,
+                );
+                self.selection = None;
+                self.status = format!(
+                    "Loaded {} ({:.1}s, {} Hz, {} ch). Drag on the waveform to select.",
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    decoded.samples.len() as f64
+                        / f64::from(decoded.channels.max(1))
+                        / f64::from(decoded.sample_rate.max(1)),
+                    decoded.sample_rate,
+                    decoded.channels,
+                );
+                self.loaded_path = Some(path);
+                self.audio = Some(decoded);
+                self.loading = None;
+            }
+            Ok((_, Err(e))) => {
+                self.status = format!("Decode failed: {e}");
+                self.loading = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status = "Decode worker stopped unexpectedly.".into();
+                self.loading = None;
+            }
+        }
+    }
+
+    fn start_load(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        self.status = format!("Decoding {}…", path.display());
+        self.loading = Some(rx);
+        std::thread::spawn(move || {
+            let result = decode_file_samples(&path);
+            let _ = tx.send((path, result));
+            ctx.request_repaint();
+        });
+    }
+}
+
+fn fmt_time(d: Duration) -> String {
+    let s = d.as_secs_f64();
+    format!("{}:{:05.2}", (s / 60.0) as u64, s % 60.0)
+}
+
+pub fn render_edit_window(ui: &mut Ui, state: &mut EditWindowState, engine: &mut AudioEngine) {
+    state.poll_loading();
+    if !state.show {
+        return;
+    }
+    let mut open = state.show;
+    egui::Window::new("Waveform Editor")
+        .open(&mut open)
+        .default_pos(Pos2::new(10.0, 390.0))
+        .default_size(Vec2::new(720.0, 320.0))
+        .resizable(true)
+        .show(ui.ctx(), |ui| {
+            ui.horizontal(|ui| {
+                let current = engine.current_track.as_ref().map(|t| t.path.clone());
+                let label = if state.loading.is_some() {
+                    "Decoding…"
+                } else {
+                    "Load current track"
+                };
+                if ui
+                    .add_enabled(current.is_some() && state.loading.is_none(), egui::Button::new(label))
+                    .clicked()
+                {
+                    if let Some(path) = current {
+                        state.start_load(ui.ctx(), path);
+                    }
+                }
+                if ui.button("Trim silence").clicked() {
+                    if let Some(a) = &state.audio {
+                        let pad = (a.sample_rate as usize) / 20; // 50 ms context
+                        match edit::trim_silence_range(
+                            &a.samples,
+                            usize::from(a.channels),
+                            -50.0,
+                            pad,
+                        ) {
+                            Some(range) => {
+                                state.selection = Some(range);
+                                state.status = "Selection = trimmed range (-50 dB, 50 ms pad).".into();
+                            }
+                            None => state.status = "Track is all silence at -50 dB.".into(),
+                        }
+                    }
+                }
+                ui.checkbox(&mut state.ab_loop, "A-B loop selection");
+                if ui.button("Play selection").clicked() {
+                    if let Some((start, _)) = state.selection {
+                        engine.seek(state.frame_to_duration(start));
+                        engine.resume();
+                    }
+                }
+            });
+
+            // Waveform
+            let frames = state.frames();
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 140.0), Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 4.0, Color32::from_rgb(18, 22, 30));
+            if frames > 0 && !state.peaks.is_empty() {
+                if let Some((s, e)) = state.selection {
+                    let x0 = rect.left() + rect.width() * (s as f32 / frames as f32);
+                    let x1 = rect.left() + rect.width() * (e as f32 / frames as f32);
+                    painter.rect_filled(
+                        Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom())),
+                        0.0,
+                        Color32::from_rgba_unmultiplied(80, 160, 255, 60),
+                    );
+                }
+                let mid = rect.center().y;
+                let half = rect.height() / 2.0 - 4.0;
+                let n = state.peaks.len();
+                for (i, (lo, hi)) in state.peaks.iter().enumerate() {
+                    let x = rect.left() + rect.width() * (i as f32 / n as f32);
+                    painter.line_segment(
+                        [
+                            Pos2::new(x, mid - hi.clamp(-1.0, 1.0) * half),
+                            Pos2::new(x, mid - lo.clamp(-1.0, 1.0) * half),
+                        ],
+                        Stroke::new(1.0, Color32::from_rgb(120, 220, 140)),
+                    );
+                }
+                // Playhead
+                if let Some(track) = &engine.current_track {
+                    if Some(&track.path) == state.loaded_path.as_ref()
+                        && track.duration > Duration::ZERO
+                    {
+                        let ratio =
+                            engine.position.as_secs_f32() / track.duration.as_secs_f32();
+                        let x = rect.left() + rect.width() * ratio.clamp(0.0, 1.0);
+                        painter.line_segment(
+                            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                            Stroke::new(1.5, Color32::from_rgb(255, 200, 80)),
+                        );
+                    }
+                }
+                // Drag selection
+                let frame_at = |pos: Pos2| -> usize {
+                    let ratio = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    (ratio * frames as f32) as usize
+                };
+                if response.drag_started() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        state.drag_anchor = Some(frame_at(pos));
+                    }
+                }
+                if response.dragged() {
+                    if let (Some(anchor), Some(pos)) =
+                        (state.drag_anchor, response.interact_pointer_pos())
+                    {
+                        let cur = frame_at(pos);
+                        state.selection = Some((anchor.min(cur), anchor.max(cur).max(anchor.min(cur) + 1)));
+                    }
+                }
+                if response.drag_stopped() {
+                    state.drag_anchor = None;
+                }
+                if response.clicked() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        engine.seek(state.frame_to_duration(frame_at(pos)));
+                    }
+                }
+            } else {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "No waveform loaded",
+                    egui::FontId::proportional(14.0),
+                    Color32::GRAY,
+                );
+            }
+
+            // Selection stats + export
+            ui.horizontal(|ui| {
+                match (state.selection, &state.audio) {
+                    (Some((s, e)), Some(a)) => {
+                        let ch = usize::from(a.channels);
+                        let slice = &a.samples[s * ch..e.min(frames) * ch];
+                        ui.label(format!(
+                            "Selection {} – {} ({:.2}s) · peak {:.1} dB · RMS {:.1} dB · normalize {:+.1} dB",
+                            fmt_time(state.frame_to_duration(s)),
+                            fmt_time(state.frame_to_duration(e)),
+                            (e - s) as f64 / f64::from(a.sample_rate.max(1)),
+                            edit::peak_db(slice),
+                            edit::rms_db(slice),
+                            20.0 * edit::normalize_gain(slice, -1.0).log10(),
+                        ));
+                    }
+                    _ => {
+                        ui.label("No selection (export uses the whole track).");
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut state.normalize_on_export, "Normalize to -1 dB");
+                ui.checkbox(&mut state.fade_on_export, "10 ms fades");
+                if ui.button("Export selection as WAV…").clicked() {
+                    if let Some(a) = &state.audio {
+                        let range = state.selection.unwrap_or((0, frames));
+                        let ch = usize::from(a.channels);
+                        let slice = &a.samples[range.0 * ch..range.1.min(frames) * ch];
+                        let gain = if state.normalize_on_export {
+                            edit::normalize_gain(slice, -1.0)
+                        } else {
+                            1.0
+                        };
+                        let fade = if state.fade_on_export {
+                            (a.sample_rate as usize) / 100
+                        } else {
+                            0
+                        };
+                        let rendered = edit::render_selection(&a.samples, ch, range, gain, fade);
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("WAV audio", &["wav"])
+                            .set_file_name("retroamp-clip.wav")
+                            .save_file()
+                        {
+                            state.status = match edit::write_wav_pcm16(
+                                &path,
+                                &rendered,
+                                a.channels,
+                                a.sample_rate,
+                            ) {
+                                Ok(()) => format!("Exported {}", path.display()),
+                                Err(e) => format!("Export failed: {e}"),
+                            };
+                        }
+                    }
+                }
+            });
+            ui.label(&state.status);
+        });
+    state.show = open;
+}
