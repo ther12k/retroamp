@@ -172,6 +172,7 @@ pub struct AudioEngine {
     pub balance: f32,
     pub eq: EqSettings,
     shared_params: Arc<Mutex<AudioParams>>,
+    seek_tx: crossbeam_channel::Sender<Duration>,
     vis_data: Arc<Mutex<VisData>>,
     mono_vis_buffer: Arc<Mutex<Vec<f32>>>,
     fft_planner: Arc<Mutex<FftPlanner<f32>>>,
@@ -184,7 +185,6 @@ pub struct AudioParams {
     pub volume: f32,
     pub balance: f32,
     pub eq: EqSettings,
-    pub seek_request: Option<Duration>,
 }
 
 impl AudioEngine {
@@ -193,9 +193,9 @@ impl AudioEngine {
             volume: 0.8,
             balance: 0.0,
             eq: EqSettings::default(),
-            seek_request: None,
         }));
 
+        let (seek_tx, _seek_rx) = crossbeam_channel::unbounded();
         Self {
             sink_handle: None,
             player: None,
@@ -206,6 +206,7 @@ impl AudioEngine {
             balance: 0.0,
             eq: EqSettings::default(),
             shared_params,
+            seek_tx,
             vis_data: Arc::new(Mutex::new(VisData::default())),
             mono_vis_buffer: Arc::new(Mutex::new(Vec::with_capacity(2048))),
             fft_planner: Arc::new(Mutex::new(FftPlanner::new())),
@@ -284,9 +285,9 @@ impl AudioEngine {
             volume: self.volume,
             balance: self.balance,
             eq: self.eq,
-            seek_request: None,
         }));
         let mono_vis_buffer = Arc::new(Mutex::new(Vec::with_capacity(2048)));
+        let (seek_tx, seek_rx) = crossbeam_channel::unbounded();
 
         let audio_source = SymphoniaSource::new(
             format,
@@ -295,6 +296,7 @@ impl AudioEngine {
             sample_rate,
             channels,
             shared_params.clone(),
+            seek_rx,
             mono_vis_buffer.clone(),
             is_finished.clone(),
             cancellation,
@@ -314,6 +316,7 @@ impl AudioEngine {
         // Publish the new source's shared state only after priming succeeds.
         self.is_finished = is_finished;
         self.shared_params = shared_params;
+        self.seek_tx = seek_tx;
         self.mono_vis_buffer = mono_vis_buffer;
         self.player = Some(player);
         self.state = PlaybackState::Playing;
@@ -363,8 +366,14 @@ impl AudioEngine {
             return;
         }
         self.position = pos;
-        let mut p = self.shared_params.lock();
-        p.seek_request = Some(pos);
+        // Dedicated nonblocking channel: a seek must never wait on (or be
+        // lost behind) the params lock, least of all at end of track.
+        // Unbounded is deliberate: sends are user gestures (click/drag),
+        // the decode path drains the whole queue per packet and only the
+        // latest position is applied, so queued entries are 16-byte
+        // Durations that coalesce away on the next packet — a bounded
+        // channel would instead drop the latest seek, the one that wins.
+        let _ = self.seek_tx.send(pos);
         self.last_position_update = std::time::Instant::now();
     }
 
@@ -757,11 +766,58 @@ struct SymphoniaSource {
     current_frame_samples: Vec<f32>,
     sample_index: usize,
     shared_params: Arc<Mutex<AudioParams>>,
+    seek_rx: crossbeam_channel::Receiver<Duration>,
     mono_vis_buffer: Arc<Mutex<Vec<f32>>>,
+    /// A seek could not clear the visualizer buffer because the UI held
+    /// it; clear on the next successful visualizer update instead of
+    /// mixing pre- and post-seek samples.
+    vis_reset_pending: bool,
+    /// Last parameters the audio path successfully polled. The audio path
+    /// never blocks on `shared_params`: a contended poll reuses this cache
+    /// for one packet instead of waiting on the UI thread.
+    cached_params: AudioParams,
     is_finished: Arc<AtomicBool>,
     // 10 Biquad filters per channel (up to 2 channels)
     eq_filters: [[BiquadFilter; 10]; 2],
     last_applied_eq: EqSettings,
+}
+
+/// Poll shared parameters without ever blocking the audio path.
+///
+/// Returns `None` when the UI thread holds the lock; the caller reuses its
+/// cached parameters for this packet. Seeks travel on their own channel
+/// (see `AudioEngine::seek`), so lock contention can delay EQ/balance by
+/// one packet but can never delay or drop a seek.
+fn poll_shared_params(shared: &Mutex<AudioParams>) -> Option<AudioParams> {
+    shared.try_lock().map(|params| params.clone())
+}
+
+/// Drain queued seeks without blocking; only the latest position matters.
+fn poll_seek_request(seek_rx: &crossbeam_channel::Receiver<Duration>) -> Option<Duration> {
+    let mut latest = None;
+    while let Ok(pos) = seek_rx.try_recv() {
+        latest = Some(pos);
+    }
+    latest
+}
+
+/// Push mono visualizer samples without blocking; drop the chunk when the
+/// UI thread holds the buffer. One dropped visualizer frame is invisible,
+/// a blocked audio callback is an audible glitch.
+fn push_mono_vis(buffer: &Mutex<Vec<f32>>, chunk: &[f32], reset_pending: &mut bool) -> bool {
+    let Some(mut vbuf) = buffer.try_lock() else {
+        return false;
+    };
+    if *reset_pending {
+        vbuf.clear();
+        *reset_pending = false;
+    }
+    vbuf.extend_from_slice(chunk);
+    if vbuf.len() > 2048 {
+        let excess = vbuf.len() - 2048;
+        vbuf.drain(0..excess);
+    }
+    true
 }
 
 impl SymphoniaSource {
@@ -772,6 +828,7 @@ impl SymphoniaSource {
         sample_rate: u32,
         channels: u16,
         shared_params: Arc<Mutex<AudioParams>>,
+        seek_rx: crossbeam_channel::Receiver<Duration>,
         mono_vis_buffer: Arc<Mutex<Vec<f32>>>,
         is_finished: Arc<AtomicBool>,
         cancellation: &AtomicBool,
@@ -783,6 +840,7 @@ impl SymphoniaSource {
             sample_rate,
             channels,
             shared_params,
+            seek_rx,
             mono_vis_buffer,
             is_finished,
             cancellation,
@@ -797,12 +855,16 @@ impl SymphoniaSource {
         sample_rate: u32,
         channels: u16,
         shared_params: Arc<Mutex<AudioParams>>,
+        seek_rx: crossbeam_channel::Receiver<Duration>,
         mono_vis_buffer: Arc<Mutex<Vec<f32>>>,
         is_finished: Arc<AtomicBool>,
         cancellation: &AtomicBool,
         priming_packet_budget: usize,
     ) -> Result<Self, String> {
-        let initial_eq = shared_params.lock().eq;
+        // Construction runs on the background decode thread, not the audio
+        // callback, so one blocking read to seed the cache is fine.
+        let cached_params = shared_params.lock().clone();
+        let initial_eq = cached_params.eq;
         let mut filters = [[BiquadFilter::default(); 10]; 2];
 
         // Initialize biquad filters for each band and channel
@@ -833,7 +895,10 @@ impl SymphoniaSource {
             current_frame_samples: Vec::with_capacity(4096),
             sample_index: 0,
             shared_params,
+            seek_rx,
             mono_vis_buffer,
+            vis_reset_pending: false,
+            cached_params,
             is_finished,
             eq_filters: filters,
             last_applied_eq: initial_eq,
@@ -843,10 +908,15 @@ impl SymphoniaSource {
     }
 
     fn check_and_update_dsp(&mut self) -> bool {
-        let (seek_request, eq) = {
-            let mut params = self.shared_params.lock();
-            (params.seek_request.take(), params.eq)
-        };
+        // Seek first, on its own channel: it takes precedence over a
+        // terminal EOF even while the UI holds the params lock.
+        let seek_request = poll_seek_request(&self.seek_rx);
+        if let Some(params) = poll_shared_params(&self.shared_params) {
+            self.cached_params = params;
+        }
+        // UI holds the lock: keep cached EQ/balance for this packet.
+        // Never wait here.
+        let eq = self.cached_params.eq;
         let mut reset_filters = false;
         let mut seek_succeeded = false;
         if let Some(target_pos) = seek_request {
@@ -861,7 +931,12 @@ impl SymphoniaSource {
                     self.sample_index = 0;
                     self.stream_ended = false;
                     self.is_finished.store(false, Ordering::SeqCst);
-                    self.mono_vis_buffer.lock().clear();
+                    if let Some(mut vbuf) = self.mono_vis_buffer.try_lock() {
+                        vbuf.clear();
+                        self.vis_reset_pending = false;
+                    } else {
+                        self.vis_reset_pending = true;
+                    }
                     self.seek_target_ts = (seeked.actual_ts < seeked.required_ts)
                         .then_some(seeked.required_ts);
                     reset_filters = true;
@@ -915,10 +990,25 @@ impl SymphoniaSource {
         }
     }
 
+    /// Terminal paths must not leave a pending visualizer reset behind:
+    /// if a seek succeeded but the next packet is EOF, no further chunk
+    /// will ever arrive to clear pre-seek samples. Best-effort try_lock,
+    /// same nonblocking rule as the rest of the audio path; stop() on the
+    /// UI thread remains the final clear.
+    fn flush_pending_vis_reset(&mut self) {
+        if self.vis_reset_pending {
+            if let Some(mut vbuf) = self.mono_vis_buffer.try_lock() {
+                vbuf.clear();
+                self.vis_reset_pending = false;
+            }
+        }
+    }
+
     fn load_next_packet(&mut self) -> PacketLoad {
         self.check_and_update_dsp();
         if self.stream_ended {
-            return PacketLoad::End;
+            self.flush_pending_vis_reset();
+                return PacketLoad::End;
         }
 
         self.current_frame_samples.clear();
@@ -929,11 +1019,13 @@ impl SymphoniaSource {
             Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 self.stream_ended = true;
                 self.is_finished.store(true, Ordering::SeqCst);
+                self.flush_pending_vis_reset();
                 return PacketLoad::End;
             }
             Err(_) => {
                 self.stream_ended = true;
                 self.is_finished.store(true, Ordering::SeqCst);
+                self.flush_pending_vis_reset();
                 return PacketLoad::End;
             }
         };
@@ -948,6 +1040,7 @@ impl SymphoniaSource {
             Err(_) => {
                 self.stream_ended = true;
                 self.is_finished.store(true, Ordering::SeqCst);
+                self.flush_pending_vis_reset();
                 return PacketLoad::End;
             }
         };
@@ -965,7 +1058,8 @@ impl SymphoniaSource {
             log::warn!("Stopping audio after a mid-stream format change");
             self.stream_ended = true;
             self.is_finished.store(true, Ordering::SeqCst);
-            return PacketLoad::End;
+            self.flush_pending_vis_reset();
+                return PacketLoad::End;
         }
 
         let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
@@ -1013,7 +1107,7 @@ impl SymphoniaSource {
         }
 
         let channels = self.channels as usize;
-        let params = self.shared_params.lock().clone();
+        let params = self.cached_params.clone();
         let (pan_l, pan_r) = if params.balance < 0.0 {
             (1.0, 1.0 + params.balance)
         } else if params.balance > 0.0 {
@@ -1051,12 +1145,7 @@ impl SymphoniaSource {
         }
 
         if !mono_vis_chunk.is_empty() {
-            let mut vbuf = self.mono_vis_buffer.lock();
-            vbuf.extend_from_slice(&mono_vis_chunk);
-            if vbuf.len() > 2048 {
-                let excess = vbuf.len() - 2048;
-                vbuf.drain(0..excess);
-            }
+            push_mono_vis(&self.mono_vis_buffer, &mono_vis_chunk, &mut self.vis_reset_pending);
         }
 
         if self.current_frame_samples.is_empty() {
@@ -1083,7 +1172,7 @@ impl Iterator for SymphoniaSource {
     fn next(&mut self) -> Option<Self::Item> {
         let seek_pending = self.sample_index == 0
             && !self.current_frame_samples.is_empty()
-            && self.shared_params.lock().seek_request.is_some();
+            && !self.seek_rx.is_empty();
         if seek_pending && self.check_and_update_dsp() && !self.load_next_audio_span() {
             return None;
         }
@@ -1243,6 +1332,16 @@ mod framing_tests {
             &cancellation,
         )
         .unwrap()
+        .0
+    }
+
+    fn wav_source_with_seek(
+        wav: Vec<u8>,
+        claimed_channels: u16,
+    ) -> (SymphoniaSource, crossbeam_channel::Sender<Duration>) {
+        let cancellation = AtomicBool::new(false);
+        wav_source_with_options(wav, claimed_channels, 0.0, MAX_PRIMING_PACKETS, &cancellation)
+            .unwrap()
     }
 
     fn wav_source_with_options(
@@ -1251,7 +1350,7 @@ mod framing_tests {
         balance: f32,
         packet_budget: usize,
         cancellation: &AtomicBool,
-    ) -> Result<SymphoniaSource, String> {
+    ) -> Result<(SymphoniaSource, crossbeam_channel::Sender<Duration>), String> {
         let mut hint = Hint::new();
         hint.with_extension("wav");
         let input = MediaSourceStream::new(Box::new(std::io::Cursor::new(wav)), Default::default());
@@ -1266,7 +1365,8 @@ mod framing_tests {
         let decoder = symphonia::default::get_codecs()
             .make(params, &DecoderOptions::default())
             .unwrap();
-        SymphoniaSource::new_with_priming_budget(
+        let (seek_tx, seek_rx) = crossbeam_channel::unbounded();
+        let source = SymphoniaSource::new_with_priming_budget(
             format,
             decoder,
             id,
@@ -1276,13 +1376,14 @@ mod framing_tests {
                 volume: 1.0,
                 balance,
                 eq: EqSettings::default(),
-                seek_request: None,
             })),
+            seek_rx,
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(AtomicBool::new(false)),
             cancellation,
             packet_budget,
-        )
+        )?;
+        Ok((source, seek_tx))
     }
 
     fn decode_through_source(wav: Vec<u8>, claimed_channels: u16) -> (u16, usize) {
@@ -1292,11 +1393,11 @@ mod framing_tests {
 
     #[test]
     fn seek_starts_at_requested_pcm_frame() {
-        let mut source = wav_source(wav(2, 2400), 2);
+        let (mut source, seek_tx) = wav_source_with_seek(wav(2, 2400), 2);
         let initial_span = source.current_span_len().unwrap();
         assert_eq!(source.by_ref().take(initial_span).count(), initial_span);
         // 10 ms × 44,100 Hz = frame 441, the first negative sample here.
-        source.shared_params.lock().seek_request = Some(Duration::from_millis(10));
+        seek_tx.send(Duration::from_millis(10)).unwrap();
         let samples: Vec<_> = source.collect();
         assert_eq!(samples.len(), (2400 - 441) * 2);
         assert!(samples[0] < 0.0);
@@ -1369,7 +1470,7 @@ mod framing_tests {
     fn balance_pans_front_pair_of_multichannel_audio_only() {
         let values = [4000, 8000, 12000, 16000, 20000, 24000];
         let cancellation = AtomicBool::new(false);
-        let source = wav_source_with_options(
+        let (source, _seek_tx) = wav_source_with_options(
             wav_with_interleaved_samples(6, &values),
             6,
             -1.0,
@@ -1427,6 +1528,89 @@ mod framing_tests {
     fn surround_wav_preserves_frame_count() {
         let (channels, samples) = decode_through_source(wav(6, 800), 6);
         assert_eq!((channels, samples), (6, 4800), "5.1 × 800 frames must emit all 6 samples per frame");
+    }
+
+    #[test]
+    fn contended_params_poll_never_blocks_and_seek_is_lock_free() {
+        let shared = Mutex::new(AudioParams {
+            volume: 1.0,
+            balance: 0.25,
+            eq: EqSettings::default(),
+        });
+        let (seek_tx, seek_rx) = crossbeam_channel::unbounded();
+        seek_tx.send(Duration::from_millis(10)).unwrap();
+        {
+            let _ui_hold = shared.lock();
+            assert!(poll_shared_params(&shared).is_none());
+            // The seek does not wait on the params lock at all.
+            assert_eq!(poll_seek_request(&seek_rx), Some(Duration::from_millis(10)));
+        }
+        let params = poll_shared_params(&shared).expect("uncontended poll succeeds");
+        assert_eq!(params.balance, 0.25);
+        assert_eq!(poll_seek_request(&seek_rx), None, "seek consumed exactly once");
+    }
+
+    #[test]
+    fn queued_seek_beats_eof_while_params_lock_is_held() {
+        // Regression (Dot review PR #1): a seek queued on the final span
+        // while the UI held the params lock was lost to terminal EOF.
+        let (mut source, seek_tx) = wav_source_with_seek(wav(2, 2400), 2);
+        let initial_span = source.current_span_len().unwrap();
+        assert_eq!(source.by_ref().take(initial_span).count(), initial_span);
+        seek_tx.send(Duration::from_millis(10)).unwrap();
+        let shared_params = source.shared_params.clone();
+        let _ui_hold = shared_params.lock();
+        // Through Rodio's span polling, like the real player.
+        let samples: Vec<_> = rodio::source::UniformSourceIterator::new(
+            source,
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU32::new(44_100).unwrap(),
+        )
+        .collect();
+        assert_eq!(samples.len(), (2400 - 441) * 2);
+        assert!(samples[0] < 0.0);
+    }
+
+    #[test]
+    fn queued_seeks_coalesce_to_latest_only() {
+        // Drag-seek queues many positions; only the latest may apply,
+        // exactly once, and the queue must be empty afterwards.
+        let (seek_tx, seek_rx) = crossbeam_channel::unbounded();
+        for ms in [5, 10, 15, 20] {
+            seek_tx.send(Duration::from_millis(ms)).unwrap();
+        }
+        assert_eq!(poll_seek_request(&seek_rx), Some(Duration::from_millis(20)));
+        assert_eq!(poll_seek_request(&seek_rx), None);
+    }
+
+    #[test]
+    fn seek_after_eof_revives_source_for_ab_loop() {
+        // Editor A-B loop at EOF: after the source is fully drained and
+        // is_finished is set, a queued seek back must revive playback
+        // instead of the terminal EOF winning.
+        let (mut source, seek_tx) = wav_source_with_seek(wav(2, 2400), 2);
+        let first: Vec<_> = source.by_ref().collect();
+        assert_eq!(first.len(), 2400 * 2);
+        assert!(source.is_finished.load(Ordering::SeqCst), "EOF reached");
+        seek_tx.send(Duration::from_millis(10)).unwrap();
+        let second: Vec<_> = source.by_ref().collect();
+        assert_eq!(second.len(), (2400 - 441) * 2, "seek back from EOF replays");
+        assert!(second[0] < 0.0, "replay starts at frame 441");
+    }
+
+    #[test]
+    fn contended_visualizer_push_drops_chunk_and_keeps_reset_pending() {
+        let buffer = Mutex::new(vec![0.5]);
+        let mut reset_pending = true;
+        {
+            let _ui_hold = buffer.lock();
+            assert!(!push_mono_vis(&buffer, &[1.0, 2.0], &mut reset_pending));
+        }
+        assert!(reset_pending, "reset survives contention");
+        assert_eq!(*buffer.lock(), vec![0.5], "dropped chunk leaves buffer intact");
+        assert!(push_mono_vis(&buffer, &[1.0], &mut reset_pending));
+        assert!(!reset_pending);
+        assert_eq!(*buffer.lock(), vec![1.0], "pre-seek samples cleared, not mixed");
     }
 
     #[test]
