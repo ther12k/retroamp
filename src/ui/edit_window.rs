@@ -33,6 +33,12 @@ pub struct EditWindowState {
     /// when the selection changes, never per frame.
     stats_cache: Option<((usize, usize), f32, f32, f32)>,
     exporting: Option<Receiver<String>>,
+    /// EOF boundary suppression held until the player actually drains
+    /// and update() consumes the finish (one frame is not enough).
+    eof_suppress: bool,
+    /// Last playing-track path seen; a change clears one-shot state so
+    /// A->B->A never reapplies a stale boundary.
+    last_track_path: Option<PathBuf>,
 }
 
 impl Default for EditWindowState {
@@ -52,6 +58,8 @@ impl Default for EditWindowState {
             play_until: None,
             stats_cache: None,
             exporting: None,
+            eof_suppress: false,
+            last_track_path: None,
         }
     }
 }
@@ -87,8 +95,31 @@ impl EditWindowState {
     /// auto-advance so a selection ending at track EOF loops/pauses
     /// instead of advancing. Returns true when it handled the boundary.
     pub fn enforce_selection_bounds(&mut self, engine: &mut AudioEngine) -> bool {
+        let current_path = engine.current_track.as_ref().map(|t| t.path.clone());
+        if current_path != self.last_track_path {
+            self.last_track_path = current_path;
+            self.play_until = None;
+            self.eof_suppress = false;
+        }
         if !engine.is_playing() || !self.is_current_track(engine) {
+            self.eof_suppress = false;
             return false;
+        }
+        if self.eof_suppress {
+            // Hold suppression until drained; then loop restart / one-shot
+            // end is consumed by this frame's update().
+            if engine.is_drained_finished() {
+                self.eof_suppress = false;
+                if self.ab_loop {
+                    if let (Some((start, _)), Some(path)) =
+                        (self.selection, self.loaded_path.clone())
+                    {
+                        let _ = engine.play_file(&path);
+                        engine.seek(self.frame_to_duration(start));
+                    }
+                }
+            }
+            return true;
         }
         // Selection ending at (or past) track EOF: the stream finishing
         // is the boundary signal, since position stops advancing there.
@@ -106,10 +137,9 @@ impl EditWindowState {
         if self.ab_loop {
             if let Some((start, end)) = self.selection {
                 if at_eof_boundary(end) {
-                    if let Some(path) = self.loaded_path.clone() {
-                        let _ = engine.play_file(&path);
-                        engine.seek(self.frame_to_duration(start));
-                    }
+                    // Wait for drain before restarting; suppress advance
+                    // on every frame until then.
+                    self.eof_suppress = true;
                     return true;
                 }
                 if engine.position >= self.frame_to_duration(end) {
@@ -122,7 +152,8 @@ impl EditWindowState {
         if let Some(end) = self.play_until {
             if at_eof_boundary(end) {
                 self.play_until = None;
-                return true; // suppress auto-advance; track ends here
+                self.eof_suppress = true;
+                return true; // suppress auto-advance until drained
             }
             if engine.position >= self.frame_to_duration(end) {
                 engine.pause();
@@ -297,7 +328,7 @@ pub fn render_edit_window(ui: &mut Ui, state: &mut EditWindowState, engine: &mut
                             Pos2::new(x, mid - hi.clamp(-1.0, 1.0) * half),
                             Pos2::new(x, mid - lo.clamp(-1.0, 1.0) * half),
                         ],
-                        Stroke::new(1.0, Color32::from_rgb(120, 220, 140)),
+                        Stroke::new(1.0_f32, Color32::from_rgb(120, 220, 140)),
                     );
                 }
                 // Playhead
@@ -310,7 +341,7 @@ pub fn render_edit_window(ui: &mut Ui, state: &mut EditWindowState, engine: &mut
                         let x = rect.left() + rect.width() * ratio.clamp(0.0, 1.0);
                         painter.line_segment(
                             [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                            Stroke::new(1.5, Color32::from_rgb(255, 200, 80)),
+                            Stroke::new(1.5_f32, Color32::from_rgb(255, 200, 80)),
                         );
                     }
                 }
@@ -354,10 +385,13 @@ pub fn render_edit_window(ui: &mut Ui, state: &mut EditWindowState, engine: &mut
             ui.horizontal(|ui| {
                 match (state.selection, &state.audio) {
                     (Some((s, e)), Some(a)) => {
-                        let stale = state
-                            .stats_cache
-                            .map(|(range, ..)| range != (s, e))
-                            .unwrap_or(true);
+                        // Never scan on the GUI thread mid-drag; stats
+                        // recompute once when the drag ends.
+                        let stale = state.drag_anchor.is_none()
+                            && state
+                                .stats_cache
+                                .map(|(range, ..)| range != (s, e))
+                                .unwrap_or(true);
                         if stale {
                             let ch = usize::from(a.channels);
                             let slice = &a.samples[s * ch..e.min(frames) * ch];
@@ -368,7 +402,8 @@ pub fn render_edit_window(ui: &mut Ui, state: &mut EditWindowState, engine: &mut
                                 20.0 * edit::normalize_gain(slice, -1.0).log10(),
                             ));
                         }
-                        let (_, peak, rms, norm) = state.stats_cache.unwrap();
+                        let (_, peak, rms, norm) =
+                            state.stats_cache.unwrap_or(((s, e), 0.0, 0.0, 0.0));
                         ui.label(format!(
                             "Selection {} – {} ({:.2}s) · peak {:.1} dB · RMS {:.1} dB · normalize {:+.1} dB",
                             fmt_time(state.frame_to_duration(s)),
@@ -391,12 +426,7 @@ pub fn render_edit_window(ui: &mut Ui, state: &mut EditWindowState, engine: &mut
                     if let Some(a) = &state.audio {
                         let range = state.selection.unwrap_or((0, frames));
                         let ch = usize::from(a.channels);
-                        let slice = &a.samples[range.0 * ch..range.1.min(frames) * ch];
-                        let gain = if state.normalize_on_export {
-                            edit::normalize_gain(slice, -1.0)
-                        } else {
-                            1.0
-                        };
+                        let normalize = state.normalize_on_export; // gain in worker
                         let fade = if state.fade_on_export {
                             (a.sample_rate as usize) / 100
                         } else {
@@ -422,13 +452,20 @@ pub fn render_edit_window(ui: &mut Ui, state: &mut EditWindowState, engine: &mut
                                     "Export refused: target is the source track.".into();
                             } else if state.exporting.is_none() {
                                 // Render + write off the UI thread.
-                                let samples = a.samples.clone();
+                                let samples = std::sync::Arc::clone(&a.samples);
                                 let (channels, sample_rate) = (a.channels, a.sample_rate);
                                 let (tx, rx) = channel();
                                 state.exporting = Some(rx);
                                 state.status = format!("Exporting {}…", path.display());
                                 let ctx = ui.ctx().clone();
                                 std::thread::spawn(move || {
+                                    let gain = if normalize {
+                                        let slice =
+                                            &samples[range.0 * ch..range.1.min(samples.len() / ch) * ch];
+                                        edit::normalize_gain(slice, -1.0)
+                                    } else {
+                                        1.0
+                                    };
                                     let rendered =
                                         edit::render_selection(&samples, ch, range, gain, fade);
                                     let msg = match edit::write_wav_pcm16(

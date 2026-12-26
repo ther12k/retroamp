@@ -399,6 +399,13 @@ impl AudioEngine {
         self.is_finished.load(Ordering::SeqCst)
     }
 
+    /// Decoder EOF *and* output drained — the same predicate update()
+    /// uses to declare the track finished.
+    pub fn is_drained_finished(&self) -> bool {
+        self.is_finished.load(Ordering::SeqCst)
+            && self.player.as_ref().is_none_or(Player::empty)
+    }
+
     /// Check if stream completed and update playback time
     pub fn update(&mut self) -> bool {
         let mut track_finished = false;
@@ -550,7 +557,9 @@ pub fn probe_duration(path: &Path) -> Option<Duration> {
 /// track. Call it off the UI thread. A mid-stream format change stops
 /// the decode (same rule as playback) rather than corrupting the buffer.
 pub struct DecodedAudio {
-    pub samples: Vec<f32>,
+    /// Shared immutable buffer: export/stats workers clone the Arc,
+    /// never the samples.
+    pub samples: Arc<Vec<f32>>,
     pub channels: u16,
     pub sample_rate: u32,
 }
@@ -626,7 +635,7 @@ pub fn decode_file_samples(path: &Path) -> Result<DecodedAudio, String> {
             return Err("Audio track contains no decodable samples".into());
         }
         Ok(DecodedAudio {
-            samples,
+            samples: Arc::new(samples),
             channels: channels as u16,
             sample_rate,
         })
