@@ -5,7 +5,7 @@
 //! RetroAmp's MIT tree; no ruAudacity (GPL-3.0) code is used. No GUI, no
 //! decoding here: callers hand in samples, get ranges/peaks/rendered audio.
 
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -140,8 +140,15 @@ pub fn write_wav_pcm16(
     let data_len = (samples.len() * 2) as u32;
     let byte_rate = sample_rate * u32::from(channels) * 2;
     let block_align = channels * 2;
-    let mut w = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
-    let write = |w: &mut BufWriter<File>, bytes: &[u8]| {
+    // create_new: never truncate an existing file — in particular the
+    // loaded source track, whose non-destructive promise this protects.
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("Refusing to overwrite {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(file);
+    let write = |w: &mut BufWriter<std::fs::File>, bytes: &[u8]| {
         w.write_all(bytes).map_err(|e| e.to_string())
     };
     write(&mut w, b"RIFF")?;
@@ -215,6 +222,9 @@ mod tests {
         assert_eq!(&bytes[36..40], b"data");
         assert_eq!(bytes.len(), 44 + 8);
         assert_eq!(i16::from_le_bytes([bytes[46], bytes[47]]), 32767);
+        // Overwrite refusal: same path again fails, bytes unchanged.
+        assert!(write_wav_pcm16(&dir, &[0.0], 1, 8000).is_err());
+        assert_eq!(std::fs::read(&dir).unwrap(), bytes);
         let _ = std::fs::remove_file(dir);
     }
 }

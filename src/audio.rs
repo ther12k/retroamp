@@ -393,6 +393,12 @@ impl AudioEngine {
         self.state == PlaybackState::Playing
     }
 
+    /// Stream reached EOF (player may still be draining). The editor uses
+    /// this to arbitrate a selection ending at EOF before auto-advance.
+    pub fn is_stream_finished(&self) -> bool {
+        self.is_finished.load(Ordering::SeqCst)
+    }
+
     /// Check if stream completed and update playback time
     pub fn update(&mut self) -> bool {
         let mut track_finished = false;
@@ -604,6 +610,15 @@ pub fn decode_file_samples(path: &Path) -> Result<DecodedAudio, String> {
             let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
             buf.copy_interleaved_ref(decoded);
             let complete = buf.samples().len() / channels * channels;
+            // Editor budget: ~256 MiB of f32. Refuse long recordings with a
+            // clear error instead of allocating gigabytes for a clip tool.
+            const MAX_EDITOR_SAMPLES: usize = 64 * 1024 * 1024;
+            if samples.len() + complete > MAX_EDITOR_SAMPLES {
+                return Err(
+                    "Track too long for the waveform editor (decoded budget 256 MiB);                      trim it in a full editor first"
+                        .into(),
+                );
+            }
             samples.extend_from_slice(&buf.samples()[..complete]);
         }
         let (channels, sample_rate) = layout.ok_or("Audio track contains no decodable samples")?;

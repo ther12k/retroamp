@@ -5,7 +5,7 @@
 //! is RetroAmp's own (see docs/EDITOR_PLAN.md). Editing is
 //! non-destructive: the source file is never written.
 
-use crate::audio::{decode_file_samples, AudioEngine, DecodedAudio};
+use crate::audio::{decode_file_samples, AudioEngine, DecodedAudio, PlaybackState};
 use crate::edit;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::path::PathBuf;
@@ -25,8 +25,14 @@ pub struct EditWindowState {
     pub ab_loop: bool,
     normalize_on_export: bool,
     fade_on_export: bool,
-    status: String,
-    loading: Option<Receiver<(PathBuf, Result<DecodedAudio, String>)>>,
+        status: String,
+    loading: Option<Receiver<(PathBuf, Result<(DecodedAudio, Vec<(f32, f32)>), String>)>>,
+    /// One-shot selection playback end frame (A-B loop uses selection).
+    play_until: Option<usize>,
+    /// Cached (range, peak_db, rms_db, normalize_gain_db); recomputed only
+    /// when the selection changes, never per frame.
+    stats_cache: Option<((usize, usize), f32, f32, f32)>,
+    exporting: Option<Receiver<String>>,
 }
 
 impl Default for EditWindowState {
@@ -43,6 +49,9 @@ impl Default for EditWindowState {
             fade_on_export: true,
             status: "Load the current track to edit its waveform.".into(),
             loading: None,
+            play_until: None,
+            stats_cache: None,
+            exporting: None,
         }
     }
 }
@@ -64,28 +73,87 @@ impl EditWindowState {
         }
     }
 
-    /// A-B loop enforcement, called every frame from the app update.
-    pub fn enforce_ab_loop(&self, engine: &mut AudioEngine) {
-        if !self.ab_loop || !engine.is_playing() {
-            return;
-        }
-        if let Some((start, end)) = self.selection {
-            if engine.position >= self.frame_to_duration(end) {
-                engine.seek(self.frame_to_duration(start));
-            }
+    /// Transport actions only ever touch the player while it is playing
+    /// the loaded waveform's track — never a different track that was
+    /// switched to after loading.
+    fn is_current_track(&self, engine: &AudioEngine) -> bool {
+        match (&engine.current_track, &self.loaded_path) {
+            (Some(track), Some(loaded)) => &track.path == loaded,
+            _ => false,
         }
     }
 
+    /// Bounded selection playback, called every frame *before* EOF
+    /// auto-advance so a selection ending at track EOF loops/pauses
+    /// instead of advancing. Returns true when it handled the boundary.
+    pub fn enforce_selection_bounds(&mut self, engine: &mut AudioEngine) -> bool {
+        if !engine.is_playing() || !self.is_current_track(engine) {
+            return false;
+        }
+        // Selection ending at (or past) track EOF: the stream finishing
+        // is the boundary signal, since position stops advancing there.
+        let at_eof_boundary = |end: usize| {
+            engine.is_stream_finished()
+                && engine
+                    .current_track
+                    .as_ref()
+                    .map(|track| {
+                        self.frame_to_duration(end) + Duration::from_millis(50)
+                            >= track.duration
+                    })
+                    .unwrap_or(false)
+        };
+        if self.ab_loop {
+            if let Some((start, end)) = self.selection {
+                if at_eof_boundary(end) {
+                    if let Some(path) = self.loaded_path.clone() {
+                        let _ = engine.play_file(&path);
+                        engine.seek(self.frame_to_duration(start));
+                    }
+                    return true;
+                }
+                if engine.position >= self.frame_to_duration(end) {
+                    engine.seek(self.frame_to_duration(start));
+                    return true;
+                }
+            }
+            return false;
+        }
+        if let Some(end) = self.play_until {
+            if at_eof_boundary(end) {
+                self.play_until = None;
+                return true; // suppress auto-advance; track ends here
+            }
+            if engine.position >= self.frame_to_duration(end) {
+                engine.pause();
+                self.play_until = None;
+                return true;
+            }
+        }
+        false
+    }
+
     fn poll_loading(&mut self) {
+        if let Some(rx) = &self.exporting {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    self.status = msg;
+                    self.exporting = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.status = "Export worker stopped unexpectedly.".into();
+                    self.exporting = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let Some(rx) = &self.loading else { return };
         match rx.try_recv() {
-            Ok((path, Ok(decoded))) => {
-                self.peaks = edit::compute_peaks(
-                    &decoded.samples,
-                    usize::from(decoded.channels),
-                    PEAK_BUCKETS,
-                );
+            Ok((path, Ok((decoded, peaks)))) => {
+                self.peaks = peaks;
                 self.selection = None;
+                self.stats_cache = None;
+                self.play_until = None;
                 self.status = format!(
                     "Loaded {} ({:.1}s, {} Hz, {} ch). Drag on the waveform to select.",
                     path.file_name().unwrap_or_default().to_string_lossy(),
@@ -117,7 +185,15 @@ impl EditWindowState {
         self.status = format!("Decoding {}…", path.display());
         self.loading = Some(rx);
         std::thread::spawn(move || {
-            let result = decode_file_samples(&path);
+            // Decode + peaks off the UI thread.
+            let result = decode_file_samples(&path).map(|decoded| {
+                let peaks = edit::compute_peaks(
+                    &decoded.samples,
+                    usize::from(decoded.channels),
+                    PEAK_BUCKETS,
+                );
+                (decoded, peaks)
+            });
             let _ = tx.send((path, result));
             ctx.request_repaint();
         });
@@ -174,11 +250,24 @@ pub fn render_edit_window(ui: &mut Ui, state: &mut EditWindowState, engine: &mut
                     }
                 }
                 ui.checkbox(&mut state.ab_loop, "A-B loop selection");
-                if ui.button("Play selection").clicked() {
-                    if let Some((start, _)) = state.selection {
+                let current_loaded = state.is_current_track(engine);
+                if ui
+                    .add_enabled(current_loaded, egui::Button::new("Play selection"))
+                    .clicked()
+                {
+                    if let Some((start, end)) = state.selection {
+                        if engine.state == PlaybackState::Stopped {
+                            if let Some(path) = state.loaded_path.clone() {
+                                let _ = engine.play_file(&path);
+                            }
+                        }
                         engine.seek(state.frame_to_duration(start));
                         engine.resume();
+                        state.play_until = if state.ab_loop { None } else { Some(end) };
                     }
+                }
+                if state.audio.is_some() && !current_loaded {
+                    ui.label("(loaded waveform is not the playing track; transport disabled)");
                 }
             });
 
@@ -246,7 +335,7 @@ pub fn render_edit_window(ui: &mut Ui, state: &mut EditWindowState, engine: &mut
                 if response.drag_stopped() {
                     state.drag_anchor = None;
                 }
-                if response.clicked() {
+                if response.clicked() && state.is_current_track(engine) {
                     if let Some(pos) = response.interact_pointer_pos() {
                         engine.seek(state.frame_to_duration(frame_at(pos)));
                     }
@@ -265,16 +354,29 @@ pub fn render_edit_window(ui: &mut Ui, state: &mut EditWindowState, engine: &mut
             ui.horizontal(|ui| {
                 match (state.selection, &state.audio) {
                     (Some((s, e)), Some(a)) => {
-                        let ch = usize::from(a.channels);
-                        let slice = &a.samples[s * ch..e.min(frames) * ch];
+                        let stale = state
+                            .stats_cache
+                            .map(|(range, ..)| range != (s, e))
+                            .unwrap_or(true);
+                        if stale {
+                            let ch = usize::from(a.channels);
+                            let slice = &a.samples[s * ch..e.min(frames) * ch];
+                            state.stats_cache = Some((
+                                (s, e),
+                                edit::peak_db(slice),
+                                edit::rms_db(slice),
+                                20.0 * edit::normalize_gain(slice, -1.0).log10(),
+                            ));
+                        }
+                        let (_, peak, rms, norm) = state.stats_cache.unwrap();
                         ui.label(format!(
                             "Selection {} – {} ({:.2}s) · peak {:.1} dB · RMS {:.1} dB · normalize {:+.1} dB",
                             fmt_time(state.frame_to_duration(s)),
                             fmt_time(state.frame_to_duration(e)),
                             (e - s) as f64 / f64::from(a.sample_rate.max(1)),
-                            edit::peak_db(slice),
-                            edit::rms_db(slice),
-                            20.0 * edit::normalize_gain(slice, -1.0).log10(),
+                            peak,
+                            rms,
+                            norm,
                         ));
                     }
                     _ => {
@@ -300,21 +402,45 @@ pub fn render_edit_window(ui: &mut Ui, state: &mut EditWindowState, engine: &mut
                         } else {
                             0
                         };
-                        let rendered = edit::render_selection(&a.samples, ch, range, gain, fade);
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("WAV audio", &["wav"])
                             .set_file_name("retroamp-clip.wav")
                             .save_file()
                         {
-                            state.status = match edit::write_wav_pcm16(
-                                &path,
-                                &rendered,
-                                a.channels,
-                                a.sample_rate,
+                            // Never overwrite the loaded source (aliases
+                            // included via canonicalize); the WAV writer
+                            // additionally refuses any existing file.
+                            let same_as_source = match (
+                                std::fs::canonicalize(&path),
+                                state.loaded_path.as_ref().and_then(|p| std::fs::canonicalize(p).ok()),
                             ) {
-                                Ok(()) => format!("Exported {}", path.display()),
-                                Err(e) => format!("Export failed: {e}"),
+                                (Ok(out), Some(src)) => out == src,
+                                _ => Some(&path) == state.loaded_path.as_ref(),
                             };
+                            if same_as_source {
+                                state.status =
+                                    "Export refused: target is the source track.".into();
+                            } else if state.exporting.is_none() {
+                                // Render + write off the UI thread.
+                                let samples = a.samples.clone();
+                                let (channels, sample_rate) = (a.channels, a.sample_rate);
+                                let (tx, rx) = channel();
+                                state.exporting = Some(rx);
+                                state.status = format!("Exporting {}…", path.display());
+                                let ctx = ui.ctx().clone();
+                                std::thread::spawn(move || {
+                                    let rendered =
+                                        edit::render_selection(&samples, ch, range, gain, fade);
+                                    let msg = match edit::write_wav_pcm16(
+                                        &path, &rendered, channels, sample_rate,
+                                    ) {
+                                        Ok(()) => format!("Exported {}", path.display()),
+                                        Err(e) => format!("Export failed: {e}"),
+                                    };
+                                    let _ = tx.send(msg);
+                                    ctx.request_repaint();
+                                });
+                            }
                         }
                     }
                 }

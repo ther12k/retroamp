@@ -1039,7 +1039,11 @@ impl App for WinampApp {
         // Adopt a finished background load before anything else: the outcome
         // may start or stop playback, which changes what update() reports.
         self.poll_pending_load();
-        let track_finished = self.audio.update();
+        // Editor selection bounds arbitrate before EOF auto-advance, so a
+        // selection ending at track EOF loops/pauses instead of advancing.
+        let editor_handled_boundary =
+            self.edit_state.enforce_selection_bounds(&mut self.audio);
+        let track_finished = self.audio.update() && !editor_handled_boundary;
         if track_finished {
             if self.main_state.repeat {
                 // Replay the finished row; if it turns out broken, the chain
@@ -1171,7 +1175,6 @@ impl App for WinampApp {
         self.textures = Some(textures);
 
         // Waveform editor (floating window; expands the viewport below).
-        self.edit_state.enforce_ab_loop(&mut self.audio);
         // Only touch egui when open: an idle player must sleep, and even an
         // empty foreground Area keeps requesting frames.
         if self.edit_state.show {
