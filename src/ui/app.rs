@@ -6,6 +6,7 @@ use crate::config::AppConfig;
 use crate::skin::{Skin, MAIN_WIDTH, MAIN_HEIGHT, EQ_WIDTH, EQ_HEIGHT, PL_DEFAULT_WIDTH};
 use crate::ui::classic_vector::{render_vector_eq, render_vector_main, render_vector_playlist};
 use crate::ui::cyberpunk::{render_cyberpunk_eq, render_cyberpunk_main, render_cyberpunk_playlist};
+use crate::ui::edit_window::{render_edit_window, EditWindowState};
 use crate::ui::eq_window::{render_eq_window, EqAction, EqWindowState};
 use crate::ui::main_window::{render_main_window, MainAction, MainWindowState, VisMode};
 use crate::ui::modern_hifi::{render_hifi_eq, render_hifi_main, render_hifi_playlist};
@@ -126,6 +127,7 @@ pub struct WinampApp {
     pub audio: AudioEngine,
     pub main_state: MainWindowState,
     pub eq_state: EqWindowState,
+    pub edit_state: EditWindowState,
     pub playlist_state: PlaylistWindowState,
     pub current_track_index: Option<usize>,
     pub playback_error: Option<String>,
@@ -385,6 +387,7 @@ impl WinampApp {
             audio,
             main_state,
             eq_state: EqWindowState::default(),
+            edit_state: EditWindowState::default(),
             playlist_state,
             current_track_index: None,
             playback_error: None,
@@ -1036,7 +1039,11 @@ impl App for WinampApp {
         // Adopt a finished background load before anything else: the outcome
         // may start or stop playback, which changes what update() reports.
         self.poll_pending_load();
-        let track_finished = self.audio.update();
+        // Editor selection bounds arbitrate before EOF auto-advance, so a
+        // selection ending at track EOF loops/pauses instead of advancing.
+        let editor_handled_boundary =
+            self.edit_state.enforce_selection_bounds(&mut self.audio);
+        let track_finished = self.audio.update() && !editor_handled_boundary;
         if track_finished {
             if self.main_state.repeat {
                 // Replay the finished row; if it turns out broken, the chain
@@ -1167,6 +1174,17 @@ impl App for WinampApp {
         // Restore textures
         self.textures = Some(textures);
 
+        // Waveform editor (floating window; expands the viewport below).
+        // Only touch egui when open: an idle player must sleep, and even an
+        // empty foreground Area keeps requesting frames.
+        if self.edit_state.show {
+            egui::Area::new(egui::Id::new("retroamp-editor-host"))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    render_edit_window(ui, &mut self.edit_state, &mut self.audio);
+                });
+        }
+
         // Sticky window movement: if Equalizer was moved and Playlist is docked to it, carry Playlist along
         let eq_delta = self.eq_state.position - old_eq_pos;
         if eq_delta != egui::Vec2::ZERO && self.pl_docked && self.eq_docked {
@@ -1207,6 +1225,10 @@ impl App for WinampApp {
         if self.main_state.show_playlist {
             w = w.max(self.playlist_state.position.x + PL_DEFAULT_WIDTH);
             h = h.max(self.playlist_state.position.y + self.playlist_state.height);
+        }
+        if self.edit_state.show {
+            w = w.max(760.0);
+            h = h.max(730.0);
         }
         let needed = egui::vec2(w + 10.0, h + 10.0);
         let current = ctx.input(|i| i.screen_rect().size());
@@ -1295,6 +1317,10 @@ impl App for WinampApp {
                             }
                             if menu_item(ui, &p, "Playlist Editor", self.main_state.show_playlist) {
                                 self.main_state.show_playlist = !self.main_state.show_playlist;
+                                close_menu = true;
+                            }
+                            if menu_item(ui, &p, "Waveform Editor", self.edit_state.show) {
+                                self.edit_state.show = !self.edit_state.show;
                                 close_menu = true;
                             }
                             for (label, val) in [("Scale 100%", 1.0), ("Scale 150%", 1.5), ("Scale 200%", 2.0), ("Scale 300%", 3.0)] {
