@@ -1172,11 +1172,15 @@ impl App for WinampApp {
 
         // Waveform editor (floating window; expands the viewport below).
         self.edit_state.enforce_ab_loop(&mut self.audio);
-        egui::Area::new(egui::Id::new("retroamp-editor-host"))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                render_edit_window(ui, &mut self.edit_state, &mut self.audio);
-            });
+        // Only touch egui when open: an idle player must sleep, and even an
+        // empty foreground Area keeps requesting frames.
+        if self.edit_state.show {
+            egui::Area::new(egui::Id::new("retroamp-editor-host"))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    render_edit_window(ui, &mut self.edit_state, &mut self.audio);
+                });
+        }
 
         // Sticky window movement: if Equalizer was moved and Playlist is docked to it, carry Playlist along
         let eq_delta = self.eq_state.position - old_eq_pos;
