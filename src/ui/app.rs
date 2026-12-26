@@ -349,8 +349,11 @@ impl WinampApp {
             .or_else(|_| std::env::var("WINAMP_SCALE"))
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
+            // "NaN"/"inf" parse as f32; clamp passes NaN through, so only a
+            // finite override wins over the (already sanitized) config.
+            .filter(|s| s.is_finite())
             .map(|s| s.clamp(1.0, 3.0))
-            .unwrap_or(cfg.ui_scale.clamp(1.0, 3.0));
+            .unwrap_or(cfg.ui_scale);
 
         // Apply persisted playlist size (13px rows + 58px chrome, classic metric).
         playlist_state.height = 58.0 + cfg.playlist_rows.clamp(2.0, 64.0) * 13.0;
