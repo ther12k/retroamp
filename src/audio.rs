@@ -368,6 +368,11 @@ impl AudioEngine {
         self.position = pos;
         // Dedicated nonblocking channel: a seek must never wait on (or be
         // lost behind) the params lock, least of all at end of track.
+        // Unbounded is deliberate: sends are user gestures (click/drag),
+        // the decode path drains the whole queue per packet and only the
+        // latest position is applied, so queued entries are 16-byte
+        // Durations that coalesce away on the next packet — a bounded
+        // channel would instead drop the latest seek, the one that wins.
         let _ = self.seek_tx.send(pos);
         self.last_position_update = std::time::Instant::now();
     }
@@ -985,10 +990,25 @@ impl SymphoniaSource {
         }
     }
 
+    /// Terminal paths must not leave a pending visualizer reset behind:
+    /// if a seek succeeded but the next packet is EOF, no further chunk
+    /// will ever arrive to clear pre-seek samples. Best-effort try_lock,
+    /// same nonblocking rule as the rest of the audio path; stop() on the
+    /// UI thread remains the final clear.
+    fn flush_pending_vis_reset(&mut self) {
+        if self.vis_reset_pending {
+            if let Some(mut vbuf) = self.mono_vis_buffer.try_lock() {
+                vbuf.clear();
+                self.vis_reset_pending = false;
+            }
+        }
+    }
+
     fn load_next_packet(&mut self) -> PacketLoad {
         self.check_and_update_dsp();
         if self.stream_ended {
-            return PacketLoad::End;
+            self.flush_pending_vis_reset();
+                return PacketLoad::End;
         }
 
         self.current_frame_samples.clear();
@@ -999,11 +1019,13 @@ impl SymphoniaSource {
             Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 self.stream_ended = true;
                 self.is_finished.store(true, Ordering::SeqCst);
+                self.flush_pending_vis_reset();
                 return PacketLoad::End;
             }
             Err(_) => {
                 self.stream_ended = true;
                 self.is_finished.store(true, Ordering::SeqCst);
+                self.flush_pending_vis_reset();
                 return PacketLoad::End;
             }
         };
@@ -1018,6 +1040,7 @@ impl SymphoniaSource {
             Err(_) => {
                 self.stream_ended = true;
                 self.is_finished.store(true, Ordering::SeqCst);
+                self.flush_pending_vis_reset();
                 return PacketLoad::End;
             }
         };
@@ -1035,7 +1058,8 @@ impl SymphoniaSource {
             log::warn!("Stopping audio after a mid-stream format change");
             self.stream_ended = true;
             self.is_finished.store(true, Ordering::SeqCst);
-            return PacketLoad::End;
+            self.flush_pending_vis_reset();
+                return PacketLoad::End;
         }
 
         let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
@@ -1545,6 +1569,33 @@ mod framing_tests {
         .collect();
         assert_eq!(samples.len(), (2400 - 441) * 2);
         assert!(samples[0] < 0.0);
+    }
+
+    #[test]
+    fn queued_seeks_coalesce_to_latest_only() {
+        // Drag-seek queues many positions; only the latest may apply,
+        // exactly once, and the queue must be empty afterwards.
+        let (seek_tx, seek_rx) = crossbeam_channel::unbounded();
+        for ms in [5, 10, 15, 20] {
+            seek_tx.send(Duration::from_millis(ms)).unwrap();
+        }
+        assert_eq!(poll_seek_request(&seek_rx), Some(Duration::from_millis(20)));
+        assert_eq!(poll_seek_request(&seek_rx), None);
+    }
+
+    #[test]
+    fn seek_after_eof_revives_source_for_ab_loop() {
+        // Editor A-B loop at EOF: after the source is fully drained and
+        // is_finished is set, a queued seek back must revive playback
+        // instead of the terminal EOF winning.
+        let (mut source, seek_tx) = wav_source_with_seek(wav(2, 2400), 2);
+        let first: Vec<_> = source.by_ref().collect();
+        assert_eq!(first.len(), 2400 * 2);
+        assert!(source.is_finished.load(Ordering::SeqCst), "EOF reached");
+        seek_tx.send(Duration::from_millis(10)).unwrap();
+        let second: Vec<_> = source.by_ref().collect();
+        assert_eq!(second.len(), (2400 - 441) * 2, "seek back from EOF replays");
+        assert!(second[0] < 0.0, "replay starts at frame 441");
     }
 
     #[test]
