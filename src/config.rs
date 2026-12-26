@@ -141,7 +141,7 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = config_path();
         match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str(&text) {
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
                 Ok(cfg) => {
                     log::info!("Loaded config from {}", path.display());
                     cfg.sanitized()
