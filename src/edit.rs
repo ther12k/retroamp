@@ -88,7 +88,9 @@ pub fn rms_db(samples: &[f32]) -> f32 {
 /// (never amplify nothing into noise), and gain is capped at +24 dB.
 pub fn normalize_gain(samples: &[f32], target_db: f32) -> f32 {
     let peak = peak_db(samples);
-    if !peak.is_finite() {
+    // A non-finite target (NaN from a broken config/UI state) must not
+    // turn into a NaN gain that silently zeroes the export.
+    if !peak.is_finite() || !target_db.is_finite() {
         return 1.0;
     }
     10.0f32.powf(((target_db - peak).min(24.0)) / 20.0)
@@ -106,6 +108,8 @@ pub fn render_selection(
     if channels == 0 {
         return Vec::new();
     }
+    // Non-finite gain renders silence, never NaN/inf samples downstream.
+    let gain = if gain.is_finite() { gain } else { 0.0 };
     let frames = samples.len() / channels;
     let start = range.0.min(frames);
     let end = range.1.min(frames).max(start);
@@ -137,9 +141,23 @@ pub fn write_wav_pcm16(
     if channels == 0 || sample_rate == 0 {
         return Err("Invalid WAV format parameters".into());
     }
-    let data_len = (samples.len() * 2) as u32;
-    let byte_rate = sample_rate * u32::from(channels) * 2;
-    let block_align = channels * 2;
+    // A partial final frame would make the header lie about the layout.
+    if samples.len() % usize::from(channels) != 0 {
+        return Err("Sample count is not a whole number of frames".into());
+    }
+    // RIFF sizes are u32: reject instead of wrapping into a corrupt file.
+    let data_len = u32::try_from(samples.len())
+        .ok()
+        .and_then(|n| n.checked_mul(2))
+        .filter(|&n| n <= u32::MAX - 36)
+        .ok_or("Selection too large for WAV (RIFF 4 GiB limit)")?;
+    let byte_rate = sample_rate
+        .checked_mul(u32::from(channels))
+        .and_then(|n| n.checked_mul(2))
+        .ok_or("Invalid WAV format parameters")?;
+    let block_align = channels
+        .checked_mul(2)
+        .ok_or("Invalid WAV format parameters")?;
     // create_new: never truncate an existing file — in particular the
     // loaded source track, whose non-destructive promise this protects.
     let file = OpenOptions::new()
@@ -148,26 +166,38 @@ pub fn write_wav_pcm16(
         .open(path)
         .map_err(|e| format!("Refusing to overwrite {}: {e}", path.display()))?;
     let mut w = BufWriter::new(file);
-    let write = |w: &mut BufWriter<std::fs::File>, bytes: &[u8]| {
-        w.write_all(bytes).map_err(|e| e.to_string())
+    let write_all = |w: &mut BufWriter<std::fs::File>| -> Result<(), String> {
+        let write = |w: &mut BufWriter<std::fs::File>, bytes: &[u8]| {
+            w.write_all(bytes).map_err(|e| e.to_string())
+        };
+        write(w, b"RIFF")?;
+        write(w, &(36 + data_len).to_le_bytes())?;
+        write(w, b"WAVEfmt ")?;
+        write(w, &16u32.to_le_bytes())?;
+        write(w, &1u16.to_le_bytes())?; // PCM
+        write(w, &channels.to_le_bytes())?;
+        write(w, &sample_rate.to_le_bytes())?;
+        write(w, &byte_rate.to_le_bytes())?;
+        write(w, &block_align.to_le_bytes())?;
+        write(w, &16u16.to_le_bytes())?;
+        write(w, b"data")?;
+        write(w, &data_len.to_le_bytes())?;
+        for &s in samples {
+            // NaN renders as silence; clamp alone would pass it through.
+            let s = if s.is_nan() { 0.0 } else { s };
+            let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            write(w, &v.to_le_bytes())?;
+        }
+        w.flush().map_err(|e| e.to_string())
     };
-    write(&mut w, b"RIFF")?;
-    write(&mut w, &(36 + data_len).to_le_bytes())?;
-    write(&mut w, b"WAVEfmt ")?;
-    write(&mut w, &16u32.to_le_bytes())?;
-    write(&mut w, &1u16.to_le_bytes())?; // PCM
-    write(&mut w, &channels.to_le_bytes())?;
-    write(&mut w, &sample_rate.to_le_bytes())?;
-    write(&mut w, &byte_rate.to_le_bytes())?;
-    write(&mut w, &block_align.to_le_bytes())?;
-    write(&mut w, &16u16.to_le_bytes())?;
-    write(&mut w, b"data")?;
-    write(&mut w, &data_len.to_le_bytes())?;
-    for &s in samples {
-        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        write(&mut w, &v.to_le_bytes())?;
+    if let Err(e) = write_all(&mut w) {
+        // Drop the partial file: leaving it would block every retry at
+        // this path (create_new) with a corrupt clip.
+        drop(w);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
     }
-    w.flush().map_err(|e| e.to_string())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -225,6 +255,41 @@ mod tests {
         // Overwrite refusal: same path again fails, bytes unchanged.
         assert!(write_wav_pcm16(&dir, &[0.0], 1, 8000).is_err());
         assert_eq!(std::fs::read(&dir).unwrap(), bytes);
+        let _ = std::fs::remove_file(dir);
+    }
+
+    #[test]
+    fn non_finite_gain_and_target_never_produce_nan() {
+        assert_eq!(normalize_gain(&[0.5], f32::NAN), 1.0);
+        assert_eq!(normalize_gain(&[0.5], f32::INFINITY), 1.0);
+        let out = render_selection(&[1.0, 1.0], 1, (0, 2), f32::NAN, 0);
+        assert_eq!(out, vec![0.0, 0.0]);
+        let out = render_selection(&[1.0, 1.0], 1, (0, 2), f32::INFINITY, 0);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn wav_writer_rejects_partial_frame_and_bad_rates_without_creating() {
+        let dir = std::env::temp_dir().join("retroamp-edit-reject-test.wav");
+        let _ = std::fs::remove_file(&dir);
+        // 3 samples / 2 channels = partial frame.
+        assert!(write_wav_pcm16(&dir, &[0.0, 0.0, 0.0], 2, 44100).is_err());
+        assert!(!dir.exists());
+        // byte_rate would overflow u32.
+        assert!(write_wav_pcm16(&dir, &[0.0, 0.0], 2, u32::MAX).is_err());
+        assert!(!dir.exists());
+        // block_align would overflow u16.
+        assert!(write_wav_pcm16(&dir, &vec![0.0; 40000], 40000, 8000).is_err());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn wav_writer_renders_nan_as_silence() {
+        let dir = std::env::temp_dir().join("retroamp-edit-nan-test.wav");
+        let _ = std::fs::remove_file(&dir);
+        write_wav_pcm16(&dir, &[f32::NAN, 0.5], 2, 44100).unwrap();
+        let bytes = std::fs::read(&dir).unwrap();
+        assert_eq!(i16::from_le_bytes([bytes[44], bytes[45]]), 0);
         let _ = std::fs::remove_file(dir);
     }
 }
