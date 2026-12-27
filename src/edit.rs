@@ -5,8 +5,9 @@
 //! RetroAmp's MIT tree; no ruAudacity (GPL-3.0) code is used. No GUI, no
 //! decoding here: callers hand in samples, get ranges/peaks/rendered audio.
 
-use std::fs::OpenOptions;
-use std::io::{BufWriter, Write};
+use std::fs::Permissions;
+use std::io::{self, BufWriter, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// Min/max peak per bucket, merged across channels. `buckets` is clamped
@@ -108,11 +109,13 @@ pub fn render_selection(
     if channels == 0 {
         return Vec::new();
     }
-    // Non-finite gain renders silence, never NaN/inf samples downstream.
-    let gain = if gain.is_finite() { gain } else { 0.0 };
     let frames = samples.len() / channels;
     let start = range.0.min(frames);
     let end = range.1.min(frames).max(start);
+    // Multiplying NaN or infinity by zero would not render silence.
+    if !gain.is_finite() {
+        return vec![0.0; (end - start) * channels];
+    }
     let fade = fade_frames.min((end - start) / 2);
     let mut out = Vec::with_capacity((end - start) * channels);
     for f in start..end {
@@ -131,7 +134,7 @@ pub fn render_selection(
 }
 
 /// Write interleaved f32 as 16-bit PCM WAV (clamped, no dither — export
-/// is a clip tool, not a mastering chain). No new dependencies.
+/// is a clip tool, not a mastering chain).
 pub fn write_wav_pcm16(
     path: &Path,
     samples: &[f32],
@@ -158,46 +161,64 @@ pub fn write_wav_pcm16(
     let block_align = channels
         .checked_mul(2)
         .ok_or("Invalid WAV format parameters")?;
-    // create_new: never truncate an existing file — in particular the
-    // loaded source track, whose non-destructive promise this protects.
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| format!("Refusing to overwrite {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(file);
-    let write_all = |w: &mut BufWriter<std::fs::File>| -> Result<(), String> {
-        let write = |w: &mut BufWriter<std::fs::File>, bytes: &[u8]| {
-            w.write_all(bytes).map_err(|e| e.to_string())
-        };
-        write(w, b"RIFF")?;
-        write(w, &(36 + data_len).to_le_bytes())?;
-        write(w, b"WAVEfmt ")?;
-        write(w, &16u32.to_le_bytes())?;
-        write(w, &1u16.to_le_bytes())?; // PCM
-        write(w, &channels.to_le_bytes())?;
-        write(w, &sample_rate.to_le_bytes())?;
-        write(w, &byte_rate.to_le_bytes())?;
-        write(w, &block_align.to_le_bytes())?;
-        write(w, &16u16.to_le_bytes())?;
-        write(w, b"data")?;
-        write(w, &data_len.to_le_bytes())?;
+    write_new_file(path, |w| {
+        w.write_all(b"RIFF")?;
+        w.write_all(&(36 + data_len).to_le_bytes())?;
+        w.write_all(b"WAVEfmt ")?;
+        w.write_all(&16u32.to_le_bytes())?;
+        w.write_all(&1u16.to_le_bytes())?; // PCM
+        w.write_all(&channels.to_le_bytes())?;
+        w.write_all(&sample_rate.to_le_bytes())?;
+        w.write_all(&byte_rate.to_le_bytes())?;
+        w.write_all(&block_align.to_le_bytes())?;
+        w.write_all(&16u16.to_le_bytes())?;
+        w.write_all(b"data")?;
+        w.write_all(&data_len.to_le_bytes())?;
         for &s in samples {
             // NaN renders as silence; clamp alone would pass it through.
             let s = if s.is_nan() { 0.0 } else { s };
             let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            write(w, &v.to_le_bytes())?;
+            w.write_all(&v.to_le_bytes())?;
         }
-        w.flush().map_err(|e| e.to_string())
-    };
-    if let Err(e) = write_all(&mut w) {
-        // Drop the partial file: leaving it would block every retry at
-        // this path (create_new) with a corrupt clip.
-        drop(w);
-        let _ = std::fs::remove_file(path);
-        return Err(e);
+        Ok(())
+    })
+}
+
+fn write_new_file(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&mut std::fs::File>) -> io::Result<()>,
+) -> Result<(), String> {
+    // Refuse known collisions before encoding; persistence also checks atomically.
+    if path.symlink_metadata().is_ok() {
+        return Err(format!(
+            "Refusing to overwrite {}: file already exists",
+            path.display()
+        ));
     }
-    Ok(())
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Stage beside the destination on the same filesystem, but keep partial
+    // output private. On error, cleanup only touches the staging directory.
+    let staging = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+        .map_err(|e| e.to_string())?;
+    let mut file = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o666))
+        .tempfile_in(staging.path())
+        .map_err(|e| e.to_string())?;
+    {
+        let mut w = BufWriter::new(file.as_file_mut());
+        write(&mut w)
+            .and_then(|_| w.flush())
+            .map_err(|e| e.to_string())?;
+    }
+    // Never replace a file at the destination, even if it appeared mid-export.
+    file.persist_noclobber(path)
+        .map(|_| ())
+        .map_err(|e| format!("Refusing to overwrite {}: {}", path.display(), e.error))
 }
 
 #[cfg(test)]
@@ -262,10 +283,49 @@ mod tests {
     fn non_finite_gain_and_target_never_produce_nan() {
         assert_eq!(normalize_gain(&[0.5], f32::NAN), 1.0);
         assert_eq!(normalize_gain(&[0.5], f32::INFINITY), 1.0);
-        let out = render_selection(&[1.0, 1.0], 1, (0, 2), f32::NAN, 0);
-        assert_eq!(out, vec![0.0, 0.0]);
-        let out = render_selection(&[1.0, 1.0], 1, (0, 2), f32::INFINITY, 0);
-        assert!(out.iter().all(|s| s.is_finite()));
+        let samples = [f32::INFINITY, f32::NAN, 1.0];
+        for gain in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                render_selection(&samples, 1, (0, 99), gain, 1),
+                vec![0.0; 3]
+            );
+        }
+    }
+
+    #[test]
+    fn wav_write_failure_preserves_file_renamed_into_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.wav");
+        let replacement = dir.path().join("replacement.wav");
+        std::fs::write(&replacement, b"keep me").unwrap();
+
+        let error = write_new_file(&path, |w| {
+            w.write_all(b"RIFF")?;
+            w.flush()?;
+            std::fs::rename(&replacement, &path)?;
+            Err(io::Error::from(io::ErrorKind::StorageFull))
+        })
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            io::Error::from(io::ErrorKind::StorageFull).to_string()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn wav_writer_refuses_file_created_during_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.wav");
+        let result = write_new_file(&path, |w| {
+            w.write_all(b"RIFF")?;
+            std::fs::write(&path, b"keep me")
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
